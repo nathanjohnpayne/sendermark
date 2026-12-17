@@ -60,8 +60,11 @@ extension State {
             for target in stride(from: version + 1, through: migrations.count, by: 1) {
                 do {
                     try connection.transaction {
+                        // Another process may have migrated between the read above and this
+                        // transaction taking the write lock; if so, this step is already done.
+                        guard try Self.scalar(connection, "PRAGMA user_version") == Int64(target - 1) else { return }
                         try connection.execute(migrations[target - 1])
-                        if isEmpty, target == 1 {
+                        if target == 1 {
                             try connection.execute("PRAGMA application_id = \(Schema.applicationID)")
                         }
                         try connection.execute("PRAGMA user_version = \(target)")
@@ -69,6 +72,10 @@ extension State {
                 } catch {
                     throw StoreError.migrationFailed(from: target - 1, to: target, reason: "\(error)")
                 }
+            }
+            let reached = Int(try Self.scalar(connection, "PRAGMA user_version"))
+            guard reached == migrations.count else {
+                throw StoreError.newerSchema(found: reached, supported: migrations.count)
             }
             self.connection = connection
             schemaVersion = migrations.count

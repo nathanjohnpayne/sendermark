@@ -132,6 +132,23 @@ struct StateStoreTests {
         }
     }
 
+    @Test("text is stored whole: empty strings, non-ASCII text and embedded NUL characters")
+    func textIsLossless() throws {
+        try withTemporaryDirectory { directory in
+            let store = try State.Store(at: directory.appendingPathComponent("state.sqlite"))
+            let withNUL = State.Company(
+                contactIdentifier: "A\u{0}1", organizationName: "Before\u{0}After", domain: "", resolutionSource: "é—🏦")
+            // Differs from the first key only after the NUL, so it must be a second row.
+            let sibling = State.Company(contactIdentifier: "A\u{0}2", organizationName: "")
+            try store.save(withNUL)
+            try store.save(sibling)
+            #expect(try store.company(contactIdentifier: "A\u{0}1") == withNUL)
+            #expect(try store.company(contactIdentifier: "A\u{0}2") == sibling)
+            #expect(try store.company(contactIdentifier: "A") == nil)
+            #expect(try store.companies().count == 2)
+        }
+    }
+
     @Test("logo rows round-trip with every status", arguments: State.Logo.Status.allCases)
     func logo(status: State.Logo.Status) throws {
         try withTemporaryDirectory { directory in

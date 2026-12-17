@@ -27,8 +27,11 @@ extension State {
         }
 
         func text(_ column: Int32) -> String? {
-            guard !isNull(column), let pointer = sqlite3_column_text(statement, column) else { return nil }
-            return String(cString: pointer)
+            guard !isNull(column) else { return nil }
+            // Read by byte count, not up to the first NUL: text may hold U+0000.
+            guard let pointer = sqlite3_column_text(statement, column) else { return "" }
+            let count = Int(sqlite3_column_bytes(statement, column))
+            return String(decoding: UnsafeBufferPointer(start: pointer, count: count), as: UTF8.self)
         }
 
         func integer(_ column: Int32) -> Int64? {
@@ -108,7 +111,18 @@ extension State {
                 case let .real(number):
                     code = sqlite3_bind_double(statement, index, number)
                 case let .text(string):
-                    code = sqlite3_bind_text(statement, index, string, -1, transient)
+                    // The explicit byte length keeps a string that holds U+0000 whole; a length
+                    // of -1 would stop at the first NUL.
+                    var utf8 = string
+                    code = utf8.withUTF8 { bytes in
+                        // An empty buffer may have no base address, which SQLite would bind as NULL.
+                        guard let base = bytes.baseAddress, !bytes.isEmpty else {
+                            return sqlite3_bind_text(statement, index, "", 0, transient)
+                        }
+                        return base.withMemoryRebound(to: CChar.self, capacity: bytes.count) {
+                            sqlite3_bind_text(statement, index, $0, Int32(bytes.count), transient)
+                        }
+                    }
                 case let .blob(data):
                     // An empty Data has no base address, which SQLite would bind as NULL.
                     code = data.isEmpty

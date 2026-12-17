@@ -394,6 +394,71 @@ struct StateStoreTests {
         }
     }
 
+    @Test("a database that carries another application's ID is refused without being opened")
+    func refusesAnotherApplicationsDatabase() throws {
+        try withTemporaryDirectory { directory in
+            let url = directory.appendingPathComponent("other.sqlite")
+            #expect(FileManager.default.createFile(atPath: url.path, contents: Data()))
+            do {
+                let raw = try State.Connection(path: url.path)
+                // Sendermark's own table names and a plausible version, under another ID.
+                try raw.execute(State.Schema.migrations[0])
+                try raw.execute("PRAGMA application_id = 12345; PRAGMA user_version = 1;")
+            }
+            let before = try Data(contentsOf: url)
+            #expect(throws: State.StoreError.notASendermarkDatabase(path: url.path)) {
+                _ = try State.Store(at: url)
+            }
+            #expect(try Data(contentsOf: url) == before)
+        }
+    }
+
+    @Test("a negative schema version is an error, not a crash")
+    func refusesNegativeVersion() throws {
+        try withTemporaryDirectory { directory in
+            let url = directory.appendingPathComponent("state.sqlite")
+            _ = try State.Store(at: url)
+            try State.Connection(path: url.path).execute("PRAGMA user_version = -1")
+            #expect(throws: State.StoreError.unreadableValue(table: "database", column: "user_version", value: "-1")) {
+                _ = try State.Store(at: url)
+            }
+        }
+    }
+
+    @Test("a value SQLite would change is refused and nothing is written")
+    func refusesValuesThatWouldNotRoundTrip() throws {
+        try withTemporaryDirectory { directory in
+            let store = try State.Store(at: directory.appendingPathComponent("state.sqlite"))
+            var proposal = State.Proposal(canonicalHandle: "262966:us", proposedDomain: "vanguard.com", signalsJSON: "[]")
+
+            proposal.confidence = .nan
+            #expect(throws: State.StoreError.self) { try store.insert(proposal) }
+            proposal.confidence = nil
+            proposal.decidedAt = Date(timeIntervalSinceReferenceDate: .nan)
+            #expect(throws: State.StoreError.self) { try store.insert(proposal) }
+            proposal.decidedAt = nil
+            // Valid JSON up to the NUL, not valid as a whole.
+            proposal.signalsJSON = "[]\u{0}junk"
+            #expect(throws: State.StoreError.self) { try store.insert(proposal) }
+            #expect(try store.proposals().isEmpty)
+
+            proposal.signalsJSON = "[]"
+            proposal.confidence = .infinity
+            let stored = try store.insert(proposal)
+            #expect(try store.proposal(id: try #require(stored.id)) == stored)
+
+            // Change IDs that differ only after a NUL are two changes.
+            let entry = State.JournalEntry(
+                runID: "run", changeID: "A", contactIdentifier: "A-1", operation: "set photo", state: .prepared,
+                beforeState: Data(), timestamp: aTime)
+            var second = entry
+            second.changeID = "A\u{0}B"
+            try store.append(entry)
+            try store.append(second)
+            #expect(try store.journalEntries() == [entry, second])
+        }
+    }
+
     @Test("a stored status this version does not know is an error, not a skipped row")
     func unknownStoredValue() throws {
         try withTemporaryDirectory { directory in

@@ -109,6 +109,10 @@ extension State {
                 case let .integer(number):
                     code = sqlite3_bind_int64(statement, index, number)
                 case let .real(number):
+                    // SQLite stores NaN as NULL, so it would not read back as written.
+                    guard !number.isNaN else {
+                        throw StoreError.invalidValue(reason: "a number or date that is not a number (NaN)")
+                    }
                     code = sqlite3_bind_double(statement, index, number)
                 case let .text(string):
                     // The explicit byte length keeps a string that holds U+0000 whole; a length
@@ -120,14 +124,19 @@ extension State {
                             return sqlite3_bind_text(statement, index, "", 0, transient)
                         }
                         return base.withMemoryRebound(to: CChar.self, capacity: bytes.count) {
-                            sqlite3_bind_text(statement, index, $0, Int32(bytes.count), transient)
+                            sqlite3_bind_text64(
+                                statement, index, $0, sqlite3_uint64(bytes.count), transient, UInt8(SQLITE_UTF8))
                         }
                     }
                 case let .blob(data):
                     // An empty Data has no base address, which SQLite would bind as NULL.
                     code = data.isEmpty
                         ? sqlite3_bind_zeroblob(statement, index, 0)
-                        : data.withUnsafeBytes { sqlite3_bind_blob(statement, index, $0.baseAddress, Int32($0.count), transient) }
+                        // The 64-bit call lets SQLite refuse a blob over its size limit instead of
+                        // the length conversion trapping.
+                        : data.withUnsafeBytes {
+                            sqlite3_bind_blob64(statement, index, $0.baseAddress, sqlite3_uint64($0.count), transient)
+                        }
                 }
                 guard code == SQLITE_OK else { throw failure() }
             }
@@ -147,10 +156,10 @@ extension State {
             _ = try query(sql, bindings) { _ in () }
         }
 
-        /// Runs `body` in a transaction that takes the write lock at once, and rolls back if it
-        /// throws.
-        func transaction<T>(_ body: () throws -> T) throws -> T {
-            try execute("BEGIN IMMEDIATE")
+        /// Runs `body` in a transaction and rolls back if it throws. A writing transaction takes
+        /// the write lock at once; a read-only one gives `body` a single consistent view.
+        func transaction<T>(readOnly: Bool = false, _ body: () throws -> T) throws -> T {
+            try execute(readOnly ? "BEGIN DEFERRED" : "BEGIN IMMEDIATE")
             do {
                 let result = try body()
                 try execute("COMMIT")

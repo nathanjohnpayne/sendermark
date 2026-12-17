@@ -40,6 +40,8 @@ public enum State {
         case unknownProposal(id: Int64?)
         /// A stored value is not one this version understands. The row is not skipped.
         case unreadableValue(table: String, column: String, value: String)
+        /// A value given to the store cannot be stored without changing it. Nothing was written.
+        case invalidValue(reason: String)
         /// Any other SQLite failure, with SQLite's extended result code and message.
         case sqlite(code: Int32, message: String)
 
@@ -63,6 +65,8 @@ public enum State {
                 "There is no proposal with ID \(id.map(String.init) ?? "(none)")."
             case let .unreadableValue(table, column, value):
                 "The state database holds an unknown value \"\(value)\" in \(table).\(column)."
+            case let .invalidValue(reason):
+                "The value cannot be stored: \(reason)"
             case let .sqlite(code, message):
                 "SQLite error \(code): \(message)"
             }

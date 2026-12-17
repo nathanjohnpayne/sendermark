@@ -33,26 +33,19 @@ extension State {
             self.url = url
             let path = url.path
             try Self.createPrivateFileIfMissing(at: url)
+            try Self.refuseForeignFile(at: url)
             let connection = try Connection(path: path)
 
-            let found: (applicationID: Int64, version: Int64, objects: Int64)
+            // Admit the file: it must be empty or a Sendermark database no newer than this
+            // build. The three values are read in one transaction so that they describe one
+            // moment, even while another process is creating the schema.
+            let version: Int
             do {
-                found = (
-                    try Self.scalar(connection, "PRAGMA application_id"),
-                    try Self.scalar(connection, "PRAGMA user_version"),
-                    try Self.scalar(connection, "SELECT count(*) FROM sqlite_master")
-                )
+                version = try connection.transaction(readOnly: true) {
+                    try Self.admit(connection, path: path, supported: migrations.count)
+                }
             } catch let StoreError.sqlite(code, _) where code & 0xFF == SQLITE_NOTADB {
                 throw StoreError.notASendermarkDatabase(path: path)
-            }
-
-            let isEmpty = found.applicationID == 0 && found.version == 0 && found.objects == 0
-            guard isEmpty || found.applicationID == Int64(Schema.applicationID) else {
-                throw StoreError.notASendermarkDatabase(path: path)
-            }
-            let version = Int(found.version)
-            guard version <= migrations.count else {
-                throw StoreError.newerSchema(found: version, supported: migrations.count)
             }
 
             // One transaction per step: a failure leaves the database at the last version that
@@ -60,17 +53,20 @@ extension State {
             for target in stride(from: version + 1, through: migrations.count, by: 1) {
                 do {
                     try connection.transaction {
-                        // Another process may have migrated between the read above and this
-                        // transaction taking the write lock; if so, this step is already done.
-                        guard try Self.scalar(connection, "PRAGMA user_version") == Int64(target - 1) else { return }
+                        // Admit the file again now that this process holds the write lock. Another
+                        // process may have migrated it since the read above, in which case this
+                        // step is already done; or written its own tables, in which case the
+                        // file is refused before anything is added to it.
+                        let current = try Self.admit(connection, path: path, supported: migrations.count)
+                        guard current == target - 1 else { return }
                         try connection.execute(migrations[target - 1])
                         if target == 1 {
                             try connection.execute("PRAGMA application_id = \(Schema.applicationID)")
                         }
                         try connection.execute("PRAGMA user_version = \(target)")
                     }
-                } catch {
-                    throw StoreError.migrationFailed(from: target - 1, to: target, reason: "\(error)")
+                } catch let StoreError.sqlite(_, message) {
+                    throw StoreError.migrationFailed(from: target - 1, to: target, reason: message)
                 }
             }
             let reached = Int(try Self.scalar(connection, "PRAGMA user_version"))
@@ -102,6 +98,54 @@ extension State {
             } else if errno != EEXIST {
                 throw StoreError.cannotOpen(path: path, reason: String(cString: strerror(errno)))
             }
+        }
+
+        /// Refuses, without opening it in SQLite, a file that is plainly not Sendermark's: one
+        /// that is not a SQLite database, or one that carries another application's ID. Opening
+        /// such a file for writing could replay an interrupted transaction of its owner's, which
+        /// would change a file this store then refuses.
+        ///
+        /// An empty file passes, and so does a database with no application ID: `admit` decides
+        /// about those from inside SQLite.
+        private static func refuseForeignFile(at url: URL) throws {
+            let path = url.path
+            let header: Data
+            do {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                header = try handle.read(upToCount: 100) ?? Data()
+            } catch {
+                throw StoreError.cannotOpen(path: path, reason: error.localizedDescription)
+            }
+            guard !header.isEmpty else { return }
+            guard header.count == 100, header.prefix(16) == Data("SQLite format 3\u{0}".utf8) else {
+                throw StoreError.notASendermarkDatabase(path: path)
+            }
+            // The application ID is a big-endian 32-bit integer at offset 68 of the header.
+            let applicationID = header[68..<72].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+            guard applicationID == 0 || applicationID == UInt32(bitPattern: Schema.applicationID) else {
+                throw StoreError.notASendermarkDatabase(path: path)
+            }
+        }
+
+        /// Reads the file's identity and schema version and returns the version, or throws if
+        /// this build must not use the file. Call it inside a transaction.
+        private static func admit(_ connection: Connection, path: String, supported: Int) throws -> Int {
+            let applicationID = try scalar(connection, "PRAGMA application_id")
+            let version = try scalar(connection, "PRAGMA user_version")
+            let objects = try scalar(connection, "SELECT count(*) FROM sqlite_master")
+
+            let isEmpty = applicationID == 0 && version == 0 && objects == 0
+            guard isEmpty || applicationID == Int64(Schema.applicationID) else {
+                throw StoreError.notASendermarkDatabase(path: path)
+            }
+            guard version >= 0 else {
+                throw StoreError.unreadableValue(table: "database", column: "user_version", value: "\(version)")
+            }
+            guard version <= supported else {
+                throw StoreError.newerSchema(found: Int(version), supported: supported)
+            }
+            return Int(version)
         }
 
         private static func scalar(_ connection: Connection, _ sql: String) throws -> Int64 {
@@ -300,8 +344,12 @@ extension State.Store {
         destination_contact_identifier, destination_name, destination_domain, evidence_hash
         """
 
-    private static func bindings(_ proposal: State.Proposal) -> [State.Value] {
-        [
+    private static func bindings(_ proposal: State.Proposal) throws -> [State.Value] {
+        // SQLite's JSON check stops reading at a NUL, so it would accept whatever follows one.
+        guard !proposal.signalsJSON.utf8.contains(0) else {
+            throw State.StoreError.invalidValue(reason: "signals JSON that contains a NUL character")
+        }
+        return [
             .text(proposal.canonicalHandle), .text(proposal.proposedDomain), .text(proposal.signalsJSON),
             proposal.confidence.map(State.Value.real) ?? .null, .text(proposal.decision),
             .date(proposal.decidedAt), .text(proposal.destinationContactIdentifier),
@@ -314,7 +362,7 @@ extension State.Store {
     public func insert(_ proposal: State.Proposal) throws -> State.Proposal {
         try connection.run(
             "INSERT INTO proposal (\(Self.proposalColumns)) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            Self.bindings(proposal)
+            try Self.bindings(proposal)
         )
         var stored = proposal
         stored.id = connection.lastInsertRowID
@@ -332,7 +380,7 @@ extension State.Store {
                 destination_domain = ?, evidence_hash = ?
             WHERE id = ?
             """,
-            Self.bindings(proposal) + [.integer(id)]
+            try Self.bindings(proposal) + [.integer(id)]
         )
         guard connection.changes == 1 else { throw State.StoreError.unknownProposal(id: id) }
     }

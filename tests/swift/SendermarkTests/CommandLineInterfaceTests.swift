@@ -61,7 +61,7 @@ struct CommandLineInterfaceTests {
 
 @Suite("SendermarkCore")
 struct SendermarkCoreTests {
-    @Test("the architecture's modules exist as public, empty namespaces")
+    @Test("the architecture's modules exist as public namespaces")
     func moduleStubsExist() {
         // PRD § Architecture. PhoneLookup is P1 work (#52) and is deliberately absent.
         let modules: [Any.Type] = [

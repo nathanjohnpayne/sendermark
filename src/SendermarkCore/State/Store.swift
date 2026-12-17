@@ -33,7 +33,6 @@ extension State {
             self.url = url
             let path = url.path
             try Self.createPrivateFileIfMissing(at: url)
-            try Self.refuseForeignFile(at: url)
             let connection = try Connection(path: path)
 
             // Admit the file: it must be empty or a Sendermark database no newer than this
@@ -80,6 +79,12 @@ extension State {
         /// Creates the directory (mode 0700) and an empty database file (mode 0600) when the file
         /// is missing, so that the store is never readable by another account, even briefly
         /// (PRD § Architecture, Privacy lifecycle). An existing file or directory is not changed.
+        ///
+        /// This code never holds a descriptor on the database path itself. POSIX drops every
+        /// lock a process holds on a file when the process closes any descriptor for it, so
+        /// opening and closing the database here could release the locks of a SQLite connection
+        /// elsewhere in the process. The empty file is made under a temporary name, closed, and
+        /// only then linked into place; the link fails, changing nothing, if the path exists.
         private static func createPrivateFileIfMissing(at url: URL) throws {
             let path = url.path
             guard !FileManager.default.fileExists(atPath: path) else { return }
@@ -92,39 +97,16 @@ extension State {
             } catch {
                 throw StoreError.cannotOpen(path: path, reason: error.localizedDescription)
             }
-            let descriptor = open(path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            if descriptor >= 0 {
-                close(descriptor)
-            } else if errno != EEXIST {
+
+            let temporary = path + ".creating-" + UUID().uuidString
+            let descriptor = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            guard descriptor >= 0 else {
                 throw StoreError.cannotOpen(path: path, reason: String(cString: strerror(errno)))
             }
-        }
-
-        /// Refuses, without opening it in SQLite, a file that is plainly not Sendermark's: one
-        /// that is not a SQLite database, or one that carries another application's ID. Opening
-        /// such a file for writing could replay an interrupted transaction of its owner's, which
-        /// would change a file this store then refuses.
-        ///
-        /// An empty file passes, and so does a database with no application ID: `admit` decides
-        /// about those from inside SQLite.
-        private static func refuseForeignFile(at url: URL) throws {
-            let path = url.path
-            let header: Data
-            do {
-                let handle = try FileHandle(forReadingFrom: url)
-                defer { try? handle.close() }
-                header = try handle.read(upToCount: 100) ?? Data()
-            } catch {
-                throw StoreError.cannotOpen(path: path, reason: error.localizedDescription)
-            }
-            guard !header.isEmpty else { return }
-            guard header.count == 100, header.prefix(16) == Data("SQLite format 3\u{0}".utf8) else {
-                throw StoreError.notASendermarkDatabase(path: path)
-            }
-            // The application ID is a big-endian 32-bit integer at offset 68 of the header.
-            let applicationID = header[68..<72].reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
-            guard applicationID == 0 || applicationID == UInt32(bitPattern: Schema.applicationID) else {
-                throw StoreError.notASendermarkDatabase(path: path)
+            close(descriptor)
+            defer { unlink(temporary) }
+            if link(temporary, path) != 0, errno != EEXIST {
+                throw StoreError.cannotOpen(path: path, reason: String(cString: strerror(errno)))
             }
         }
 

@@ -49,6 +49,8 @@ struct StateStoreTests {
             #expect(try userVersion(url) == Int64(State.Schema.currentVersion))
             #expect(try permissions(folder) == 0o700)
             #expect(try permissions(url) == 0o600)
+            // Nothing is left beside the database from creating it.
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["state.sqlite"])
         }
     }
 
@@ -394,7 +396,7 @@ struct StateStoreTests {
         }
     }
 
-    @Test("a database that carries another application's ID is refused without being opened")
+    @Test("a database that carries another application's ID is refused and left unchanged")
     func refusesAnotherApplicationsDatabase() throws {
         try withTemporaryDirectory { directory in
             let url = directory.appendingPathComponent("other.sqlite")

@@ -182,7 +182,7 @@ extension LogoClient {
                 sourceFormat: body.source.format, hasTransparency: body.source.has_transparency,
                 isVector: body.source.is_vector, expiresAt: body.expires_at.flatMap(date),
                 creditsCharged: response.value(forHTTPHeaderField: "Credits-Charged").flatMap(Int.init),
-                downloadURL: downloadURL
+                address: DownloadAddress(url: downloadURL)
             )
         }
 

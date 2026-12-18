@@ -341,7 +341,12 @@ struct LogoClientTests {
             #expect(!text.contains(secretKey))
             #expect(!text.contains("opaque-token"))
         }
-        #expect(!String(reflecting: logo).contains(secretKey))
+        var dumped = ""
+        dump(logo, to: &dumped)
+        for text in ["\(logo)", String(reflecting: logo), dumped, "\(LogoClient.Lookup.logo(logo))"] {
+            #expect(!text.contains("opaque-token"))
+            #expect(text.contains("example.com"))
+        }
     }
 
     @Test("a key of the wrong kind is refused", arguments: ["", "sk_", "pk_live_x", "sk_has space", "token"])

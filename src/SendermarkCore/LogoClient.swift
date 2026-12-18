@@ -76,7 +76,19 @@ public enum LogoClient {
         public let creditsCharged: Int?
         /// The temporary download URL. Not public: `Client.download` is the only reader, so the
         /// only URL an image is saved from is one the API returned.
-        let downloadURL: URL
+        var downloadURL: URL { address.url }
+        let address: DownloadAddress
+    }
+
+    /// A signed, temporary download address. It is a credential for about a day, so printing,
+    /// interpolating or dumping it, or a `Logo` that holds it, never shows it.
+    struct DownloadAddress: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
+        CustomReflectable
+    {
+        let url: URL
+        var description: String { "<redacted>" }
+        var debugDescription: String { "<redacted>" }
+        var customMirror: Mirror { Mirror(self, children: []) }
     }
 
     /// The outcome of a lookup that reached an answer.

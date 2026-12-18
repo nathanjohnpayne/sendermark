@@ -67,7 +67,8 @@ public enum LogoClient {
         /// The source image Logo.dev holds, for the quality gate (PRD § Logo pipeline 2).
         public let sourceWidth: Int
         public let sourceHeight: Int
-        public let sourceFormat: String
+        /// Nil when Logo.dev does not know the source's format.
+        public let sourceFormat: String?
         public let hasTransparency: Bool
         public let isVector: Bool
         /// When the download stops working, about 24 hours after the lookup.

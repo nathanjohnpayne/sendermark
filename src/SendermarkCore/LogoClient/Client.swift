@@ -17,18 +17,21 @@ extension LogoClient {
         private let keys: any KeyStore
         private let transport: any Transport
         private let sleep: @Sendable (Duration) async throws -> Void
+        private let now: @Sendable () -> ContinuousClock.Instant
 
         public init(keys: any KeyStore = KeychainKeyStore(), transport: any Transport = URLSessionTransport()) {
-            self.init(keys: keys, transport: transport) { try await Task.sleep(for: $0) }
+            self.init(keys: keys, transport: transport, sleep: { try await Task.sleep(for: $0) }, now: { .now })
         }
 
         init(
             keys: any KeyStore, transport: any Transport,
-            sleep: @escaping @Sendable (Duration) async throws -> Void
+            sleep: @escaping @Sendable (Duration) async throws -> Void,
+            now: @escaping @Sendable () -> ContinuousClock.Instant
         ) {
             self.keys = keys
             self.transport = transport
             self.sleep = sleep
+            self.now = now
         }
 
         // MARK: The API: saved logos
@@ -45,7 +48,9 @@ extension LogoClient {
             request.setValue("Bearer \(key.value)", forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-            var waited = 0
+            // The limit is on time since the lookup began, so slow answers count against it:
+            // no retry is sent later than five minutes in.
+            let start = now()
             while true {
                 let (data, response) = try await send(request)
                 switch response.statusCode {
@@ -54,11 +59,11 @@ extension LogoClient {
                 case 404:
                     return .noLogo
                 case 202:
-                    guard waited + Self.retryIntervalSeconds <= Self.retryLimitSeconds else {
-                        throw Error.stillIndexing(waitedSeconds: waited)
+                    let elapsed = start.duration(to: now())
+                    guard elapsed + .seconds(Self.retryIntervalSeconds) <= .seconds(Self.retryLimitSeconds) else {
+                        throw Error.stillIndexing(waitedSeconds: Int(elapsed.components.seconds))
                     }
                     try await sleep(.seconds(Self.retryIntervalSeconds))
-                    waited += Self.retryIntervalSeconds
                 default:
                     throw Self.failure(response, data, key: key)
                 }
@@ -148,7 +153,7 @@ extension LogoClient {
                 struct Source: Decodable {
                     let width: Int
                     let height: Int
-                    let format: String
+                    let format: String?
                     let has_transparency: Bool
                     let is_vector: Bool
                 }

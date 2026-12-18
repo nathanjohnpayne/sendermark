@@ -31,6 +31,9 @@ private final class StubTransport: LogoClient.Transport, @unchecked Sendable {
     private var replies: [Reply]
     private var seen: [URLRequest] = []
     private var slept: [Duration] = []
+    private var clock = ContinuousClock.now
+    /// How long each request appears to take.
+    var requestTime = Duration.zero
 
     init(_ replies: Reply...) { self.replies = replies }
 
@@ -40,6 +43,7 @@ private final class StubTransport: LogoClient.Transport, @unchecked Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let reply = lock.withLock {
             seen.append(request)
+            clock = clock.advanced(by: requestTime)
             return replies.count > 1 ? replies.removeFirst() : replies[0]
         }
         let response = HTTPURLResponse(
@@ -48,9 +52,15 @@ private final class StubTransport: LogoClient.Transport, @unchecked Sendable {
     }
 
     func client(keys: MemoryKeys = MemoryKeys()) -> LogoClient.Client {
-        LogoClient.Client(keys: keys, transport: self) { duration in
-            self.lock.withLock { self.slept.append(duration) }
-        }
+        LogoClient.Client(
+            keys: keys, transport: self,
+            sleep: { duration in
+                self.lock.withLock {
+                    self.slept.append(duration)
+                    self.clock = self.clock.advanced(by: duration)
+                }
+            },
+            now: { self.lock.withLock { self.clock } })
     }
 }
 
@@ -142,6 +152,26 @@ struct LogoClientTests {
         }
         #expect(transport.sleeps == Array(repeating: .seconds(30), count: 10))
         #expect(transport.requests.count == 11)
+    }
+
+    @Test("time spent waiting for answers counts against the five minutes")
+    func lookupSlowAnswersCount() async throws {
+        let transport = StubTransport(indexing)
+        transport.requestTime = .seconds(10)
+        // Requests end at 10, 50, 90 ... 290 seconds; a retry after 290 would start at 320.
+        await #expect(throws: LogoClient.Error.stillIndexing(waitedSeconds: 290)) {
+            try await transport.client().lookup(domain: "example.com")
+        }
+        #expect(transport.requests.count == 8)
+        #expect(transport.sleeps.count == 7)
+    }
+
+    @Test("a logo whose source format Logo.dev does not state is still a logo")
+    func lookupWithoutSourceFormat() async throws {
+        var reply = found()
+        reply.body = Data(String(decoding: reply.body, as: UTF8.self).replacingOccurrences(of: #""format": "jpg", "#, with: "").utf8)
+        let logo = try await foundLogo(StubTransport(reply))
+        #expect(logo.sourceFormat == nil && logo.sourceWidth == 200)
     }
 
     @Test("a 404 is reported as no logo")
@@ -324,7 +354,8 @@ struct LogoClientTests {
         }
 
         let logo = try await foundLogo(StubTransport(found()))
-        let offline = LogoClient.Client(keys: MemoryKeys(), transport: FailingTransport()) { _ in }
+        let offline = LogoClient.Client(
+            keys: MemoryKeys(), transport: FailingTransport(), sleep: { _ in }, now: { .now })
         do {
             _ = try await offline.download(logo)
         } catch {
@@ -399,7 +430,7 @@ struct LogoClientTests {
             let image = try await client.download(logo)
             print(
                 "live: \(domain): 200, etag of \(logo.etag.count) characters, source \(logo.sourceWidth)x\(logo.sourceHeight) "
-                    + "\(logo.sourceFormat), credits charged \(logo.creditsCharged.map(String.init) ?? "not stated"), "
+                    + "\(logo.sourceFormat ?? "unknown format"), credits charged \(logo.creditsCharged.map(String.init) ?? "not stated"), "
                     + "downloaded a PNG of \(image.count) bytes")
             #expect(!image.isEmpty)
         }

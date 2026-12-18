@@ -48,6 +48,17 @@ Boundary rules:
 4. `LogoClient` has no code path that writes a CDN response to disk (§ Decisions 7; #18).
 5. Secrets are read from and written to the Keychain only (§ Architecture, Secrets).
 
+How `LogoClient` keeps rule 4 and the key rules (PRD silent; settled by #18):
+
+- `LogoClient.Client` writes nothing to disk. A download is returned as bytes for `LogoNormalizer`, and a preview is returned as an address that the client never fetches. Its transport keeps no cache and no cookies and follows no redirect.
+- A download takes the `Logo` value a lookup returned, never an address, and the address inside that value is not readable outside the module. So the only address an image can be saved from is one the secret-key API returned. A lookup whose download address is not HTTPS on a Logo.dev host is refused.
+- A download asks for `size=800&format=png` and is returned only if the answer is a 200 that carries a PNG. A 404, a 202 or an error page is an error, never an image. The secret key is sent to the API host only, not with the download.
+- A lookup returns the `etag` and the source image's size and format every time. A 404 is "no logo". A 202 is retried after 30 seconds as long as the retry would start within 300 seconds of the lookup's start, counting the time requests take, then reported as still indexing. A 402 is its own error, which says the month's credit is spent, and the caller stops the check (#22). A 401, 403, 429 or any other status is reported and not retried.
+- Preview addresses are `https://img.logo.dev/<domain>` with the publishable key, `format=png` and `fallback=404`.
+- A key is held in a type that prints as `<redacted>`. A secret key starts with `sk_` and a publishable key with `pk_`; a value of the wrong kind is refused when stored and again when used, so a secret key cannot end up in a preview address. Errors carry Logo.dev's status and its own message with the key removed, and never a download address, which is a temporary credential; a `Logo` that is printed or dumped does not show its address either.
+- The keys are generic passwords in the login keychain under the service `Sendermark`. Tests use made-up keys in memory; the one test that uses the Keychain writes under a service name of its own and runs only when `SENDERMARK_KEYCHAIN_TESTS` is set.
+- Only a plain host name is accepted as a domain: lower-cased, two or more labels of letters, digits and hyphens. An internationalized name is given in its `xn--` form.
+
 Several responsibilities the issues assign to "`SendermarkCore`" are not placed in a named module by the PRD: domain resolution (#21), handle canonicalization and classification (#27), the seed map (#28), proposal generation (#30), startup reconciliation (#58), undo (#23), the writer lock (#65) and private file creation and cleanup (#64). See open point O-1.
 
 ## Command-line surface
@@ -170,6 +181,7 @@ Points the PRD does not settle and no issue settles yet, or where an issue and t
 | O-14 | Which stored `etag` § Logo pipeline 5 compares against: the one recorded when the card's image was last written, or the one recorded at the last check. `logo` keeps one `etag` beside separate pending, approved and written hashes (§ Data model), and § Logo pipeline 7 spends the lookup before approval. Compared against the last check, an image approved after the lookup that fetched it could never be written while the source is unchanged; INV-17 takes the reading that keeps approval workable. Also unsettled: where the approved image is kept between approval and write, so that writing it needs no second download (see O-6 on `logo-cache/`). | § Logo pipeline 5 and 7; § Data model; #18, #22, #24 | Open; PRD ambiguous |
 | O-15 | Whether every sender number gets the label `text alerts`, or labels by purpose. Until it is decided, the one label `text alerts` from § Contact write rules holds (INV-24). | § Open questions, Product; § Contact write rules; Q-03 | Open; no issue settles it |
 | O-16 | Whether shared verification senders get a generic card or stay bare. #29 leaves them bare in the first release. | § Open questions, Product; #29 | Open; #29 covers only the first release |
+| O-17 | Whether a bad logo can be flagged on the free plan. § Logo pipeline 8 calls the flag endpoint free. Logo.dev's reference for `POST /v2/flag` says it is not billed but needs the Pro plan or above, and answers 403 below it; it also names a web form at `logo.dev/update`. `LogoClient` calls the endpoint and reports the 403. | § Logo pipeline 8; #18 | Open; not tried against the live account |
 
 Points that are open in the PRD and have an issue that will settle them. Until then, the PRD's stated default holds:
 

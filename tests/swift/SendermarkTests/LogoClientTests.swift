@@ -34,6 +34,8 @@ private final class StubTransport: LogoClient.Transport, @unchecked Sendable {
     private var clock = ContinuousClock.now
     /// How long each request appears to take.
     var requestTime = Duration.zero
+    /// How much longer than asked each sleep appears to last.
+    var oversleep = Duration.zero
 
     init(_ replies: Reply...) { self.replies = replies }
 
@@ -57,7 +59,7 @@ private final class StubTransport: LogoClient.Transport, @unchecked Sendable {
             sleep: { duration in
                 self.lock.withLock {
                     self.slept.append(duration)
-                    self.clock = self.clock.advanced(by: duration)
+                    self.clock = self.clock.advanced(by: duration + self.oversleep)
                 }
             },
             now: { self.lock.withLock { self.clock } })
@@ -164,6 +166,17 @@ struct LogoClientTests {
         }
         #expect(transport.requests.count == 8)
         #expect(transport.sleeps.count == 7)
+    }
+
+    @Test("a sleep that runs past the five minutes is not followed by another request")
+    func lookupOversleep() async throws {
+        let transport = StubTransport(indexing)
+        transport.oversleep = .seconds(240)
+        // The first sleep ends at 270 seconds, which still allows a retry; the second ends at 540.
+        await #expect(throws: LogoClient.Error.stillIndexing(waitedSeconds: 540)) {
+            try await transport.client().lookup(domain: "example.com")
+        }
+        #expect(transport.requests.count == 2)
     }
 
     @Test("a logo whose source format Logo.dev does not state is still a logo")

@@ -64,6 +64,11 @@ extension LogoClient {
                         throw Error.stillIndexing(waitedSeconds: Int(elapsed.components.seconds))
                     }
                     try await sleep(.seconds(Self.retryIntervalSeconds))
+                    // A sleep can run long, so the limit is checked again before the retry.
+                    let resumed = start.duration(to: now())
+                    guard resumed <= .seconds(Self.retryLimitSeconds) else {
+                        throw Error.stillIndexing(waitedSeconds: Int(resumed.components.seconds))
+                    }
                 default:
                     throw Self.failure(response, data, key: key)
                 }

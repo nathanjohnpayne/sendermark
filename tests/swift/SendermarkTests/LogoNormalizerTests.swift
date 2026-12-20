@@ -236,12 +236,68 @@ struct LogoNormalizerTests {
         #expect(colour(image, x: 400, y: 400) == [0, 0, 0])
     }
 
+    @Test("a picture stored on its side is measured and redrawn the way it is meant to be seen")
+    func orientation() throws {
+        // Stored 800 by 400 with a block at its left end, tagged "turn a quarter clockwise to
+        // view": seen upright it is 400 by 800 with the block at the top.
+        let stored = tile(width: 800, height: 400, background: white) { context, w, h in
+            fill(context, black, CGRect(x: 0.1 * w, y: 0.3 * h, width: 0.2 * w, height: 0.4 * h))
+        }
+        let source = try #require(CGImageSourceCreateWithData(stored as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let tagged = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(tagged, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+
+        let result = try LogoNormalizer.normalize(tagged as Data)
+        #expect(result.change == .reencoded && result.side == 800)
+        let drawn = try pixels(result.data)
+        #expect(try #require(colour(drawn, x: 400, y: 160).max()) < 60)
+        #expect(try #require(colour(drawn, x: 400, y: 640).min()) > 200)
+        #expect(try #require(colour(drawn, x: 160, y: 400).min()) > 200)
+    }
+
+    @Test("a background that holds a bare majority of the border is still the background")
+    func borderCountsEachPixelOnce() throws {
+        // On a 16-pixel tile the ring has 60 pixels. Black takes 29 of them, all four corners
+        // included; counting the corners twice would make it 33 against white's 31.
+        let data = tile(width: 16, height: 16, background: white) { context, _, _ in
+            fill(context, black, CGRect(x: 0, y: 0, width: 16, height: 1))
+            fill(context, black, CGRect(x: 0, y: 15, width: 11, height: 1))
+            fill(context, black, CGRect(x: 15, y: 15, width: 1, height: 1))
+            fill(context, black, CGRect(x: 0, y: 14, width: 1, height: 1))
+        }
+        #expect(try pixels(data).borderColour() == LogoNormalizer.Colour(255, 255, 255))
+    }
+
+    @Test("an image too small to place a mark inside the circle is refused")
+    func tooSmall() throws {
+        #expect(throws: LogoNormalizer.Failure.unsupportedDimensions(width: 2, height: 2)) {
+            try LogoNormalizer.normalize(tile(width: 2, height: 2, background: white) { _, _, _ in })
+        }
+        let smallest = tile(width: 16, height: 16, background: white) { context, w, h in
+            fill(context, black, CGRect(x: 0, y: 0, width: w, height: 4))
+        }
+        let result = try LogoNormalizer.normalize(smallest)
+        #expect(result.change == .padded)
+        let drawn = try pixels(result.data)
+        #expect(drawn.markExtent(background: drawn.borderColour()) <= safeRadius)
+    }
+
     @Test("what is not a logo is refused with a reason")
     func failures() throws {
         #expect(throws: LogoNormalizer.Failure.notAnImage) { try LogoNormalizer.normalize(Data("<html>".utf8)) }
         #expect(throws: LogoNormalizer.Failure.notAnImage) { try LogoNormalizer.normalize(Data()) }
         #expect(throws: LogoNormalizer.Failure.emptyImage) {
             try LogoNormalizer.normalize(tile(background: nil) { _, _, _ in })
+        }
+        #expect(throws: LogoNormalizer.Failure.emptyImage) {
+            try LogoNormalizer.normalize(
+                tile(background: nil) { context, w, h in
+                    context.setFillColor(red: 0, green: 0, blue: 0, alpha: 0.04)
+                    context.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                })
         }
     }
 }

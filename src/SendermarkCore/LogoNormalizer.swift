@@ -29,6 +29,8 @@ public enum LogoNormalizer {
     /// Shrinking to get under the size limit stops here.
     static let minimumSide = 256
     static let maximumSourceSide = 4096
+    /// A smaller source has too few pixels for a mark to be placed inside the safe area.
+    static let minimumSourceSide = 16
 
     /// What was done to the image, for the review sheet (#24).
     public enum Change: String, Sendable {
@@ -68,7 +70,7 @@ public enum LogoNormalizer {
     public enum Failure: Error, Equatable, CustomStringConvertible {
         case notAnImage
         case unsupportedDimensions(width: Int, height: Int)
-        /// A transparent image with nothing drawn in it.
+        /// A transparent image with nothing in it but pixels too faint to count as a mark.
         case emptyImage
         case cannotMeetSizeLimit
 
@@ -79,7 +81,7 @@ public enum LogoNormalizer {
             case .unsupportedDimensions(let width, let height):
                 "An image of \(width) by \(height) pixels cannot be used as a logo."
             case .emptyImage:
-                "The image is fully transparent; there is no logo in it."
+                "The image is transparent throughout, or nearly; there is no logo in it."
             case .cannotMeetSizeLimit:
                 "The image could not be brought under \(sizeLimit / 1000) KB."
             }
@@ -89,12 +91,16 @@ public enum LogoNormalizer {
     /// Returns the bytes to write for a downloaded logo, or the reason there are none.
     public static func normalize(_ data: Data) throws(Failure) -> Normalized {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+              let stored = CGImageSourceCreateImageAtIndex(source, 0, nil)
         else { throw .notAnImage }
+        guard max(stored.width, stored.height) >= minimumSourceSide,
+              stored.width <= maximumSourceSide, stored.height <= maximumSourceSide
+        else { throw .unsupportedDimensions(width: stored.width, height: stored.height) }
+        // A file can store its picture turned or mirrored and say so in its orientation tag.
+        // Everything below works on the picture as it is meant to be seen, because a redrawn
+        // image carries no tag.
+        let image = try upright(stored, from: source)
         let width = image.width, height = image.height
-        guard width >= 1, height >= 1, width <= maximumSourceSide, height <= maximumSourceSide else {
-            throw .unsupportedDimensions(width: width, height: height)
-        }
         guard let pixels = Pixels(image) else { throw .notAnImage }
 
         let backdrop = try pixels.isOpaque ? nil : pixels.backdropForMark()
@@ -141,6 +147,21 @@ public enum LogoNormalizer {
     }
 
     // MARK: Drawing and encoding
+
+    private static func upright(_ stored: CGImage, from source: CGImageSource) throws(Failure) -> CGImage {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        guard orientation != 1 else { return stored }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(stored.width, stored.height),
+        ]
+        guard let turned = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            throw .notAnImage
+        }
+        return turned
+    }
 
     /// The picture on a square, opaque canvas of the given side, filled with the background,
     /// with the source centred and scaled to fit and then by `scale`.
@@ -241,13 +262,14 @@ public enum LogoNormalizer {
                 let old = buckets[key] ?? (0, 0, 0, 0)
                 buckets[key] = (old.count + 1, old.red + red, old.green + green, old.blue + blue)
             }
+            // Each ring pixel is counted once: the rows take the corners, the columns the rest.
             for x in 0..<width {
                 add(x, 0)
-                add(x, height - 1)
+                if height > 1 { add(x, height - 1) }
             }
-            for y in 0..<height {
+            for y in 1..<max(height - 1, 1) {
                 add(0, y)
-                add(width - 1, y)
+                if width > 1 { add(width - 1, y) }
             }
             // Ties go to the lower key so the answer does not depend on dictionary order.
             let most = buckets.max { ($0.value.count, $1.key) < ($1.value.count, $0.key) }!.value
